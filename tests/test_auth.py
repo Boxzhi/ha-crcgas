@@ -106,7 +106,10 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.session_dead)
         with self.assertRaises(api.SessionTimeoutError):
             await client.async_get_binding_cons()
-        self.assertEqual(len(session.calls), 3)
+        self.assertEqual(len(session.calls), 2)
+        with self.assertRaises(api.SessionTimeoutError):
+            await client.async_refresh_token()
+        self.assertEqual(len(session.calls), 2)
 
     async def test_busy_is_not_auth(self):
         client, session = self.make([Response({"success":True,"msg":"系统繁忙","dataResult":"123456789012345"})])
@@ -160,6 +163,13 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(health.integration_status({"balance":"auth"}, False),"api_error")
         self.assertEqual(health.integration_status({"balance":"network","bills":"network"}),"network_error")
         self.assertEqual(health.integration_status({"balance":"api","bills":"network"}),"api_error")
+
+    def test_skipped_detail_does_not_mask_auth_or_network(self):
+        outcomes = {"balance":"auth","payments":"auth","bills":"auth","chart":"auth","detail":"skipped","binding":"auth"}
+        self.assertEqual(health.integration_status(outcomes, True), "token_expired")
+        self.assertEqual(health.integration_status({"bills":"network","detail":"skipped"}), "network_error")
+        self.assertEqual(health.integration_status({"detail":"skipped"}), "api_error")
+        self.assertEqual(health.integration_status({"bills":"api","detail":"api"}), "api_error")
 
     def test_startup_order_and_persistence_wiring(self):
         init = (ROOT / "__init__.py").read_text()

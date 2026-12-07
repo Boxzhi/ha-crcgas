@@ -23,6 +23,7 @@ from .const import (
 from . import sensor  # noqa: F401  # 预导入避免 Event Loop 阻塞
 from .payment_websocket import websocket_payment_history
 from .payment_storage import PaymentHistory
+from .snapshot_storage import LiveSnapshotStore
 from .const import CONF_CONS_NO
 
 _LOGGER = logging.getLogger(__name__)
@@ -133,3 +134,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove the private payment snapshot when the gas account is deleted."""
     await PaymentHistory(hass, entry.entry_id, entry.data.get(CONF_CONS_NO, "")).async_remove()
+    await LiveSnapshotStore(hass, entry.entry_id, entry.data.get(CONF_CONS_NO, "")).async_remove()

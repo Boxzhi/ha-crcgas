@@ -50,6 +50,15 @@
           "day": "Day of month",
           "at": "Time"
         }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate",
+        "description": "The session has expired. Enter newly obtained credentials for the existing account.",
+        "data": {
+          "refresh_token": "Refresh Token",
+          "bo_token": "BO Token",
+          "wx_code": "WeChat Code"
+        }
       }
     },
     "error": {
@@ -61,7 +70,8 @@
       "account_changed": "Use the original gas account"
     },
     "abort": {
-      "reconfigure_successful": "Credentials updated"
+      "reconfigure_successful": "Credentials updated",
+      "reauth_successful": "Authentication updated"
     }
   },
   "options": {

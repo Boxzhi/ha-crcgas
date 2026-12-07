@@ -33,7 +33,7 @@ class BalanceSnapshot:
 
 def integration_status(outcomes, session_dead=False):
     """Classify update outcomes; callers mark missing required data as api error."""
-    values = list(outcomes.values())
+    values = [value for value in outcomes.values() if value != "skipped"]
     if values and all(v == "ok" for v in values):
         return "normal"
     if "ok" in values:

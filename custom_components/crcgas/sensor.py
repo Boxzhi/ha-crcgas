@@ -30,6 +30,7 @@ from homeassistant.components.sensor.const import SensorStateClass as _SSC
 
 from .api import HuarunGasApi, SessionTimeoutError, TransportError
 from .health import BalanceSnapshot, integration_status
+from .snapshot_storage import LiveSnapshotStore
 from .tiers import TIER_KEYS, parse_tiers, parse_bill_steps, number
 from .bills import bill_month, read_date, identifier, previous_usage, monthly_totals, select_detail, detail_complete
 from .payment_storage import PAYMENT_KEYS, PaymentHistory
@@ -153,6 +154,21 @@ class HuarunGasSensor(BaseSensor):
         )
         if self.coordinator.data is not None:
             self.async_write_ha_state()
+
+    @property
+    def extra_state_attributes(self):
+        data = self.coordinator.data or {}
+        if self.sensor_type in ("account_balance", "arrears"):
+            return {"data_status": data.get("balance_data_status", "unavailable"),
+                    "last_success_at": data.get("balance_success_at"),
+                    "last_valid_value": data.get("cached_balance", {}).get(self.sensor_type)}
+        if self.sensor_type == "integration_status":
+            return {"interface_results": data.get("interface_results", {}),
+                    "last_success_at": data.get("last_success_at"),
+                    "last_attempt_at": data.get("last_fetch_time")}
+        if self.sensor_type == "tier_data_status":
+            return {"last_success_at": data.get("tier_success_at")}
+        return None
 
     @property
     def native_value(self):
@@ -702,13 +718,17 @@ async def async_setup_entry(
 
     # ========== 2. 数据更新协调器 ==========
 
-    last_valid_tiers = {}
+    live_store = LiveSnapshotStore(hass, config_entry.entry_id, cons_no)
+    await live_store.async_load()
+    last_valid_tiers = live_store.current_tiers()
     balance_snapshot = BalanceSnapshot()
+    reauth_requested = False
     payment_cache = PaymentHistory(hass, config_entry.entry_id, cons_no)
     await payment_cache.async_load()
     hass.data[DOMAIN][f"{config_entry.entry_id}_payment_cache"] = payment_cache
 
     async def async_update_data():
+        nonlocal reauth_requested
 
         """
 
@@ -778,6 +798,8 @@ async def async_setup_entry(
 
         }
 
+        if not live_store.current_tiers():
+            last_valid_tiers.clear()
         result.update(last_valid_tiers)
         result["tier_data_status"] = "stale" if last_valid_tiers else "unavailable"
         outcomes = {}
@@ -812,6 +834,7 @@ async def async_setup_entry(
             arrears_data = await api.async_query_arrears(cons_no)
             if balance_snapshot.update(arrears_data):
                 outcomes["balance"] = "ok"
+                live_store.record_balance(balance_snapshot.values)
             else:
                 _LOGGER.warning("欠费或余额响应缺少有效字段，保留上次有效值")
         except Exception as e:
@@ -855,6 +878,7 @@ async def async_setup_entry(
                         result.pop(key, None)
                     result.update(tier_data)
                     result["tier_data_status"] = "fresh"
+                    live_store.record_tiers(tier_data)
 
                 if bills:
 
@@ -984,8 +1008,8 @@ async def async_setup_entry(
 
             else:
 
-                outcomes["detail"] = "api"
-                _LOGGER.warning("缺少有效账单月份，无法查询账单详情")
+                outcomes["detail"] = "skipped" if outcomes.get("bills") in ("auth", "network") else "api"
+                _LOGGER.debug("缺少有效账单月份，无法查询账单详情")
 
         except Exception as e:
 
@@ -1029,6 +1053,21 @@ async def async_setup_entry(
             _LOGGER.warning("获取绑定信息失败: %s", type(e).__name__)
 
         result["integration_status"] = integration_status(outcomes, api.session_dead)
+        if result["integration_status"] == "normal":
+            live_store.record_success()
+        if result["integration_status"] == "token_expired" and not reauth_requested:
+            reauth_requested = True
+            config_entry.async_start_reauth(hass)
+        elif not api.session_dead:
+            reauth_requested = False
+        result["interface_results"] = dict(outcomes)
+        result["balance_data_status"] = ("fresh" if outcomes.get("balance") == "ok" else
+                                         "stale" if live_store.balance else "unavailable")
+        result["cached_balance"] = dict(live_store.balance)
+        result["balance_success_at"] = live_store.balance_at
+        result["tier_success_at"] = live_store.tier_at
+        result["last_success_at"] = live_store.success_at
+        await live_store.async_save()
         if result["integration_status"] != "normal":
             _LOGGER.warning("燃气数据更新状态: %s, 接口结果: %s",
                             result["integration_status"], outcomes)

@@ -50,6 +50,15 @@
           "day": "每月日期",
           "at": "执行时间"
         }
+      },
+      "reauth_confirm": {
+        "title": "重新认证",
+        "description": "会话已失效，请填写原燃气账户的新认证参数。",
+        "data": {
+          "refresh_token": "Refresh Token",
+          "bo_token": "BO Token",
+          "wx_code": "微信 Code"
+        }
       }
     },
     "error": {
@@ -61,7 +70,8 @@
       "account_changed": "不能通过重新配置切换户号，请使用原账户"
     },
     "abort": {
-      "reconfigure_successful": "认证信息已更新"
+      "reconfigure_successful": "认证信息已更新",
+      "reauth_successful": "认证信息已更新"
     }
   },
   "options": {

@@ -65,6 +65,7 @@ class HuarunGasApi:
         self._refresh_error = None
         self._refresh_result = {}
         self._last_recovery = float("-inf")
+        self._dead_retry_at = float("-inf")
 
         # --- 日志节流（2026-11-01 加）---
         # 「会话超时」是**不可自愈**的终态：refresh-token 已失效，只能用户重新登录。
@@ -83,6 +84,7 @@ class HuarunGasApi:
         now = time.time()
         self._dead_count += 1
         self._session_dead = True
+        self._dead_retry_at = time.monotonic() + 1800
         # 首次，或距上次 ERROR 超过 30 分钟
         if self._dead_logged_at == 0.0 or now - self._dead_logged_at >= 1800:
             _LOGGER.error(
@@ -99,6 +101,7 @@ class HuarunGasApi:
         if self._session_dead:
             _LOGGER.info("Token 已恢复（此前累计失败 %d 次）", self._dead_count)
         self._session_dead = False
+        self._dead_retry_at = float("-inf")
         self._dead_logged_at = 0.0
         self._dead_count = 0
 
@@ -209,6 +212,8 @@ class HuarunGasApi:
         """
         async with self._auth_lock:
             generation = self._generation
+            if self._session_dead and time.monotonic() < self._dead_retry_at:
+                raise SessionTimeoutError("Confirmed expired session; retry deferred")
             try:
                 data = await self._exchange(method, endpoint, **kwargs)
             except SessionTimeoutError:
@@ -245,6 +250,8 @@ class HuarunGasApi:
 
     async def _refresh_locked(self):
         """Refresh under the same lock used by all business requests."""
+        if self._session_dead and time.monotonic() < self._dead_retry_at:
+            raise SessionTimeoutError("Confirmed expired session; retry deferred")
         self._refresh_error = None
         self._refresh_result = {}
         try:
