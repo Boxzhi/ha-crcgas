@@ -99,17 +99,109 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(business, rotate)
         self.assertEqual(len(session.calls), 3)
 
-    async def test_expired_refresh_throttles_recovery(self):
-        client, session = self.make([Response(TIMEOUT), Response(TIMEOUT), Response(TIMEOUT)])
+    async def test_two_server_rejections_not_local_skips(self):
+        client, session = self.make([Response(TIMEOUT), Response(TIMEOUT), Response(TIMEOUT),
+                                     Response(TIMEOUT), Response(success({}))])
         with self.assertRaises(api.SessionTimeoutError):
             await client.async_query_arrears("test")
-        self.assertTrue(client.session_dead)
-        with self.assertRaises(api.SessionTimeoutError):
-            await client.async_get_binding_cons()
-        self.assertEqual(len(session.calls), 2)
-        with self.assertRaises(api.SessionTimeoutError):
+        self.assertFalse(client.session_dead)
+        with self.assertRaises(api.ApiResponseError):
             await client.async_refresh_token()
         self.assertEqual(len(session.calls), 2)
+        with self.assertRaises(api.SessionTimeoutError):
+            await client.async_get_binding_cons()
+        self.assertEqual(len(session.calls), 3)
+        self.assertFalse(client.session_dead)
+        client._retry_at = 0
+        with self.assertRaises(api.SessionTimeoutError):
+            await client.async_refresh_token()
+        self.assertTrue(client.session_dead)
+        await client.async_get_binding_cons()
+        self.assertFalse(client.session_dead)
+        self.assertEqual(len(session.calls), 5)
+
+    async def test_recovery_after_first_retry(self):
+        client, session = self.make([Response(TIMEOUT), Response(TOKENS)])
+        with patch.object(api, "time") as clock:
+            clock.monotonic.return_value = 100
+            with self.assertRaises(api.SessionTimeoutError):
+                await client.async_refresh_token()
+            clock.monotonic.return_value = 159
+            self.assertFalse(client.refresh_due(300))
+            clock.monotonic.return_value = 160
+            self.assertTrue(client.refresh_due(300))
+            await client.async_refresh_token("urgent")
+            self.assertFalse(client.refresh_due(300))
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(client.wx_code, "new-w")
+
+    async def test_redaction_and_malformed_results(self):
+        for result in (None, "secret", True, ["secret"], {"secret": "secret"}):
+            response = Response(dict(success(result), statusCode="secret", msg="secret"))
+            response.headers = {"Bo-Token":"secret", "secret":"secret"}
+            client, _ = self.make([response])
+            with self.assertLogs(api._LOGGER, level="WARNING") as logs:
+                with self.assertRaises(api.ApiResponseError):
+                    await client.async_refresh_token("startup")
+            self.assertNotIn("secret", str(logs.output))
+            self.assertIn("bo-token", str(logs.output))
+            self.assertEqual(client._diag["dataResult"], type(result).__name__)
+            self.assertFalse(client.session_dead)
+            self.assertEqual(client.bo_token, "old-b")
+
+    async def test_unchanged_pair_is_not_renewal(self):
+        client, _ = self.make([Response(success({"bo-token":"old-b","refresh-token":"old-r"}))])
+        with self.assertRaises(api.ApiResponseError):
+            await client.async_refresh_token()
+        self.assertEqual(client._diag["outcome"], "unchanged")
+        self.assertEqual(client._generation, 0)
+
+    async def test_timings_and_rotation(self):
+        import base64, json
+        def token(end):
+            data = json.dumps({"created":1700000000321, "exp":end}).encode()
+            return "dummy." + base64.urlsafe_b64encode(data).decode().rstrip("=") + ".test"
+        old, new = token(1700010800), token(1700016200)
+        self.assertEqual(api.auth_diag.lifetime(old)[0], 10800)
+        self.assertEqual(api.auth_diag.lifetime(new)[0], 16200)
+        client, _ = self.make([Response(success({"bo-token":new, "refresh-token":new}))])
+        client.bo_token, client.refresh_token = old, new
+        with patch.object(api.auth_diag.time, "time", return_value=1700010700):
+            self.assertTrue(client.refresh_due(300))
+            await client.async_refresh_token()
+            self.assertFalse(client.refresh_due(300))
+        self.assertTrue(client._diag["bo_extended"])
+        self.assertFalse(client._diag["refresh_extended"])
+
+    async def test_backoff_does_not_skip_expiry_window(self):
+        for remaining, expected in ((420, 120), (240, 60), (0, 900)):
+            client, _ = self.make([Response(success(None))])
+            client._failures = 3
+            with patch.object(client, "get_token_remaining_seconds", side_effect=[3600, remaining]):
+                with self.assertRaises(api.ApiResponseError):
+                    await client.async_refresh_token()
+            self.assertEqual(client._diag["retry_s"], expected)
+
+    async def test_network_error_breaks_rejection_streak(self):
+        offline = Response({})
+        offline.status = 503
+        client, _ = self.make([Response(TIMEOUT), offline, Response(TIMEOUT)])
+        for error in (api.SessionTimeoutError, api.TransportError, api.SessionTimeoutError):
+            client._retry_at = 0
+            with self.assertRaises(error):
+                await client.async_refresh_token()
+            self.assertFalse(client.session_dead)
+
+    async def test_persistence_failure(self):
+        async def fail(*args):
+            raise RuntimeError("sensitive")
+        client, _ = self.make([Response(TOKENS)], fail)
+        with self.assertLogs(api._LOGGER, level="WARNING") as logs:
+            with self.assertRaises(api.ApiResponseError):
+                await client.async_refresh_token()
+        self.assertNotIn("sensitive", str(logs.output))
+        self.assertEqual(client._generation, 0)
+        self.assertEqual(client._diag["outcome"], "internal_or_persistence_error")
 
     async def test_busy_is_not_auth(self):
         client, session = self.make([Response({"success":True,"msg":"系统繁忙","dataResult":"123456789012345"})])

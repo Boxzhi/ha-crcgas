@@ -3,7 +3,6 @@
 修复: httpx → aiohttp (HA内置，零外部依赖)
 """
 
-import base64
 import json
 import logging
 import time
@@ -13,6 +12,7 @@ from typing import Any, Dict, Optional, Callable, Awaitable
 
 import aiohttp
 
+from . import auth_diag
 from .const import (
     API_DO_REFRESH_TOKEN,
     API_GET_BINDING_CONS,
@@ -65,79 +65,28 @@ class HuarunGasApi:
         self._refresh_error = None
         self._refresh_result = {}
         self._last_recovery = float("-inf")
-        self._dead_retry_at = float("-inf")
+        self._retry_at = 0.0
+        self._failures = 0
+        self._rejections = 0
+        self._last_warning = float("-inf")
+        self._diag = {}
 
-        # --- 日志节流（2026-11-01 加）---
-        # 「会话超时」是**不可自愈**的终态：refresh-token 已失效，只能用户重新登录。
-        # 原先每分钟的紧急定时器都会打一条 ERROR，一小时 60+ 条，把 HA 的
-        # 100 行日志窗口完全占满，导致其它集成的真实故障（如 huawei_home_storage
-        # 的 401）被冲掉、无从排查。
-        #
-        # 现在：同一种失败只在**首次**和**每 30 分钟**报一次 ERROR，
-        # 其余降为 DEBUG。故障状态用 _session_dead 记录，恢复后自动重置。
-        self._session_dead = False
-        self._dead_logged_at: float = 0.0
-        self._dead_count = 0
+    def _mark_session_alive(self):
+        # A working business call disproves expiry, but not a refresh failure.
+        self._rejections = 0
 
-    def _log_session_dead(self, message: str) -> None:
-        """会话失效的节流日志：首次 + 每 30 分钟一次 ERROR，其余 DEBUG。"""
-        now = time.time()
-        self._dead_count += 1
-        self._session_dead = True
-        self._dead_retry_at = time.monotonic() + 1800
-        # 首次，或距上次 ERROR 超过 30 分钟
-        if self._dead_logged_at == 0.0 or now - self._dead_logged_at >= 1800:
-            _LOGGER.error(
-                "%s（累计 %d 次，30 分钟内不再重复报警；请重新登录以恢复）",
-                message,
-                self._dead_count,
-            )
-            self._dead_logged_at = now
-        else:
-            _LOGGER.debug("%s（已节流，第 %d 次）", message, self._dead_count)
+    def get_token_remaining_seconds(self, token=None):
+        return auth_diag.timing(token or self.bo_token)["left_s"]
 
-    def _mark_session_alive(self) -> None:
-        """刷新成功时复位节流状态。"""
-        if self._session_dead:
-            _LOGGER.info("Token 已恢复（此前累计失败 %d 次）", self._dead_count)
-        self._session_dead = False
-        self._dead_retry_at = float("-inf")
-        self._dead_logged_at = 0.0
-        self._dead_count = 0
+    def is_token_expiring_soon(self, threshold_seconds=300):
+        return any(left is not None and left < threshold_seconds
+                   for left in (self.get_token_remaining_seconds(),
+                                self.get_token_remaining_seconds(self.refresh_token)))
 
-    def _decode_jwt_payload(self, token: str) -> Optional[Dict[str, Any]]:
-        """解码JWT payload获取过期时间"""
-        try:
-            parts = token.split('.')
-            if len(parts) != 3:
-                return None
-            payload = parts[1]
-            padding = 4 - len(payload) % 4
-            if padding != 4:
-                payload += '=' * padding
-            decoded = base64.urlsafe_b64decode(payload)
-            return json.loads(decoded)
-        except Exception as e:
-            _LOGGER.warning(f"JWT解码失败: {e}")
-            return None
-
-    def get_token_remaining_seconds(self, token: str = None) -> Optional[int]:
-        """获取token剩余有效时间（秒）"""
-        token = token or self.bo_token
-        payload = self._decode_jwt_payload(token)
-        if not payload:
-            return None
-        exp = payload.get("exp")
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
-            return None
-        return max(0, exp - int(time.time()))
-
-    def is_token_expiring_soon(self, threshold_seconds: int = 300) -> bool:
-        """检查token是否即将过期（默认5分钟阈值）"""
-        remaining = self.get_token_remaining_seconds()
-        if remaining is None:
-            return False
-        return remaining < threshold_seconds
+    def refresh_due(self, threshold_seconds):
+        if self._failures:
+            return time.monotonic() >= self._retry_at
+        return self.is_token_expiring_soon(threshold_seconds)
 
     @staticmethod
     def _is_session_timeout(data: Dict[str, Any]) -> bool:
@@ -177,8 +126,8 @@ class HuarunGasApi:
 
     @property
     def session_dead(self):
-        """Only an explicit refresh rejection establishes this flag."""
-        return self._session_dead
+        """Two separate server rejections; business outcomes also gate HA reauth."""
+        return self._rejections >= 2
 
     async def _exchange(self, method, endpoint, **kwargs):
         """Single HTTP exchange. Caller owns the credential lock."""
@@ -188,6 +137,8 @@ class HuarunGasApi:
                 method, url, headers=self._get_headers(),
                 timeout=aiohttp.ClientTimeout(total=30), **kwargs,
             ) as response:
+                if endpoint == API_DO_REFRESH_TOKEN:
+                    self._diag.update(auth_diag.response_info(response))
                 if response.status != 200:
                     raise TransportError(f"HTTP {response.status}: {endpoint}")
                 try:
@@ -196,6 +147,8 @@ class HuarunGasApi:
                     raise ApiResponseError(f"Invalid JSON: {endpoint}") from exc
         except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
             raise TransportError(f"{type(exc).__name__}: {endpoint}") from exc
+        if endpoint == API_DO_REFRESH_TOKEN:
+            self._diag.update(auth_diag.body_info(data))
         if not isinstance(data, dict):
             raise ApiResponseError(f"Invalid response: {endpoint}")
         if self._is_session_timeout(data):
@@ -212,8 +165,6 @@ class HuarunGasApi:
         """
         async with self._auth_lock:
             generation = self._generation
-            if self._session_dead and time.monotonic() < self._dead_retry_at:
-                raise SessionTimeoutError("Confirmed expired session; retry deferred")
             try:
                 data = await self._exchange(method, endpoint, **kwargs)
             except SessionTimeoutError:
@@ -228,7 +179,7 @@ class HuarunGasApi:
             if self._generation == generation and time.monotonic() - self._last_recovery >= 60:
                 self._last_recovery = time.monotonic()
                 try:
-                    await self._refresh_locked()
+                    await self._refresh_locked("recovery")
                 except (SessionTimeoutError, TransportError, ApiResponseError) as exc:
                     _LOGGER.debug("认证恢复未完成: %s", type(exc).__name__)
             if self._generation == generation:
@@ -238,7 +189,7 @@ class HuarunGasApi:
                 self._mark_session_alive()
             return data
 
-    async def async_refresh_token(self) -> Dict[str, Any]:
+    async def async_refresh_token(self, source="manual") -> Dict[str, Any]:
         """Coalesce overlapping refresh calls, including failed attempts."""
         attempt = self._refresh_attempt
         async with self._auth_lock:
@@ -246,20 +197,21 @@ class HuarunGasApi:
                 if self._refresh_error is not None:
                     raise self._refresh_error("Previous simultaneous refresh failed")
                 return dict(self._refresh_result)
-            return await self._refresh_locked()
+            return await self._refresh_locked(source)
 
-    async def _refresh_locked(self):
-        """Refresh under the same lock used by all business requests."""
-        if self._session_dead and time.monotonic() < self._dead_retry_at:
-            raise SessionTimeoutError("Confirmed expired session; retry deferred")
+    async def _refresh_locked(self, source):
+        if time.monotonic() < self._retry_at:
+            raise ApiResponseError("Local refresh backoff")
         self._refresh_error = None
         self._refresh_result = {}
+        self._diag = diag = {
+            "source": source if source in ("startup", "hourly", "urgent", "recovery", "business") else "manual",
+            "bo": auth_diag.timing(self.bo_token),
+            "refresh": auth_diag.timing(self.refresh_token),
+            "outcome": "cancelled",
+        }
         try:
-            try:
-                data = await self._exchange("GET", API_DO_REFRESH_TOKEN)
-            except SessionTimeoutError:
-                self._log_session_dead("Token刷新失败(会话超时)")
-                raise
+            data = await self._exchange("GET", API_DO_REFRESH_TOKEN)
             if data.get("success") is not True:
                 raise ApiResponseError("Token refresh unsuccessful")
             result = data.get("dataResult")
@@ -270,24 +222,62 @@ class HuarunGasApi:
             new_wx = result.get("wxCode") or result.get("wxcode") or self.wx_code
             if not all(isinstance(value, str) and value for value in (new_rt, new_bt, new_wx)):
                 raise ApiResponseError("Token refresh response missing credentials")
-            if (new_rt, new_bt, new_wx) != (self.refresh_token, self.bo_token, self.wx_code):
-                self._generation += 1
-            self.refresh_token, self.bo_token, self.wx_code = new_rt, new_bt, new_wx
-            self._mark_session_alive()
+            changed = (new_rt != self.refresh_token, new_bt != self.bo_token, new_wx != self.wx_code)
+            bo_extended = auth_diag.extended(self.bo_token, new_bt)
+            rt_extended = auth_diag.extended(self.refresh_token, new_rt)
+            diag.update(bo_changed=changed[1], refresh_changed=changed[0], wx_changed=changed[2],
+                        bo_extended=bo_extended, refresh_extended=rt_extended,
+                        next_bo=auth_diag.timing(new_bt), next_refresh=auth_diag.timing(new_rt))
+            if not any(changed):
+                diag["outcome"] = "unchanged"
+                raise ApiResponseError("Credentials unchanged")
+            # Persist even a same-expiry rotation; the previous pair may be revoked.
             if self._on_token_refresh:
                 await self._on_token_refresh(new_rt, new_bt, new_wx)
+            self._generation += 1
+            self.refresh_token, self.bo_token, self.wx_code = new_rt, new_bt, new_wx
+            self._mark_session_alive()
+            diag["outcome"] = "bo_extended" if bo_extended else "rotated_unverified"
+            self._failures = 0
+            self._retry_at = 0.0
+            self._last_warning = float("-inf")
             self._refresh_result = {"refresh-token": new_rt, "bo-token": new_bt}
-            _LOGGER.info("Token刷新成功")
             return dict(self._refresh_result)
+        except asyncio.CancelledError:
+            self._refresh_error = ApiResponseError
+            raise
         except (SessionTimeoutError, TransportError, ApiResponseError) as exc:
             self._refresh_error = type(exc)
+            if isinstance(exc, SessionTimeoutError):
+                self._rejections += 1
+            else:
+                self._rejections = 0
+            if diag["outcome"] != "unchanged":
+                diag["outcome"] = type(exc).__name__
             raise
         except Exception as exc:
             self._refresh_error = ApiResponseError
+            diag["outcome"] = "internal_or_persistence_error"
             raise ApiResponseError("Token refresh or persistence failed") from exc
         finally:
-            # Publish completion, not start, so callers queued during I/O coalesce.
             self._refresh_attempt += 1
+            now = time.monotonic()
+            if self._refresh_error:
+                self._failures += 1
+                delay = (60, 120, 300, 900)[min(self._failures - 1, 3)]
+                # Do not sleep through the last five minutes of either lifetime.
+                if not self.session_dead:
+                    for token in (self.bo_token, self.refresh_token):
+                        left = self.get_token_remaining_seconds(token)
+                        if left:
+                            delay = min(delay, max(60, left - 300))
+                self._retry_at = now + delay
+                diag.update(retry_s=delay, rejected=self._rejections)
+            warn = source == "startup" or (self._refresh_error and now - self._last_warning >= 1800)
+            if warn and self._refresh_error:
+                self._last_warning = now
+            _LOGGER.log(logging.WARNING if warn else logging.INFO,
+                        "CRC GAS 续期诊断 %s", json.dumps(diag, ensure_ascii=False))
 
     async def async_get_login_info(self) -> Dict[str, Any]:
         """获取登录信息"""

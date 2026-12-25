@@ -812,21 +812,11 @@ async def async_setup_entry(
 
 
 
-        # 检查token是否即将过期
-
-        if api.is_token_expiring_soon(threshold_seconds=int(TOKEN_EXPIRE_THRESHOLD.total_seconds())):
-
-            _LOGGER.warning(f"Token即将过期，强制刷新...")
-
+        if api.refresh_due(int(TOKEN_EXPIRE_THRESHOLD.total_seconds())):
             try:
-
-                await api.async_refresh_token()
-
-            except Exception as e:
-
-                _LOGGER.error(f"强制刷新Token失败: {e}")
-
-
+                await api.async_refresh_token("business")
+            except Exception as exc:
+                _LOGGER.debug("业务前续期未完成 %s", type(exc).__name__)
 
         # 1. Query balance; preserve verified values on a transient failure.
         outcomes["balance"] = "api"
@@ -1410,5 +1400,3 @@ async def async_setup_entry(
     hass.services.async_register(DOMAIN, "fetch_history", async_fetch_history_service)
 
     _LOGGER.info(f"已注册服务: {DOMAIN}.fetch_history")
-
-

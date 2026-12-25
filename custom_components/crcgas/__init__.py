@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 
-from .api import HuarunGasApi, SessionTimeoutError
+from .api import HuarunGasApi
 from .const import (
     CONF_BO_TOKEN,
     CONF_REFRESH_TOKEN,
@@ -58,34 +58,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 存储到 hass.data，供 sensor.py 复用
     hass.data[DOMAIN][f"{entry.entry_id}_api"] = api
 
-    async def _async_refresh_token_hourly(now=None):
-        """每小时定时器回调：无条件刷新 Token"""
+    async def _refresh(source):
         try:
-            remaining = api.get_token_remaining_seconds()
-            _LOGGER.debug(f"独立定时器[整点]: 开始刷新Token，当前剩余{remaining}秒")
-            await api.async_refresh_token()
-            _LOGGER.info("独立定时器[整点]: Token刷新成功")
-        except SessionTimeoutError:
-            # api.py 的 _log_session_dead 已做节流报警，这里只留 DEBUG，
-            # 否则一次失效会被打两遍，仍然淹没日志窗口。
-            _LOGGER.debug("独立定时器[整点]: Token会话超时（详情见 api 日志）")
-        except Exception as e:
-            _LOGGER.error(f"独立定时器[整点]: Token刷新异常: {e}")
+            await api.async_refresh_token(source)
+        except Exception as exc:
+            # The API emits a throttled diagnostic without server values.
+            _LOGGER.debug("续期未完成 %s", type(exc).__name__)
+
+    async def _async_refresh_token_hourly(now=None):
+        await _refresh("startup" if now is None else "hourly")
 
     async def _async_refresh_token_urgent(now=None):
-        """紧急刷新回调：Token 剩余时间不足5分钟时刷新"""
-        try:
-            remaining = api.get_token_remaining_seconds()
-            threshold_seconds = int(TOKEN_EXPIRE_THRESHOLD.total_seconds())
-            if remaining is None or remaining >= threshold_seconds:
-                return
-            _LOGGER.debug(f"独立定时器[紧急]: Token剩余{remaining}秒(<{threshold_seconds}秒)，立即刷新...")
-            await api.async_refresh_token()
-            _LOGGER.info("独立定时器[紧急]: Token刷新成功")
-        except SessionTimeoutError:
-            _LOGGER.debug("独立定时器[紧急]: Token会话超时（详情见 api 日志）")
-        except Exception as e:
-            _LOGGER.error(f"独立定时器[紧急]: Token刷新异常: {e}")
+        if api.refresh_due(int(TOKEN_EXPIRE_THRESHOLD.total_seconds())):
+            await _refresh("urgent")
 
     # Complete the first credential attempt before any platform can query.
     # A transient refresh failure must not prevent using still-valid credentials.
