@@ -43,8 +43,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     bo_token = entry.data.get(CONF_BO_TOKEN, "")
     wx_code = entry.data.get(CONF_WX_CODE, "")
 
+    api_key = f"{entry.entry_id}_api"
+
+    def current():
+        # A request may finish while the entry is being reconfigured or unloaded.
+        return (hass.data[DOMAIN].get(api_key) is api
+                and entry.data.get(CONF_BO_TOKEN, "") == api.bo_token
+                and entry.data.get(CONF_REFRESH_TOKEN, "") == api.refresh_token
+                and entry.data.get(CONF_WX_CODE, "") == api.wx_code)
+
     async def on_token_refresh(new_refresh_token: str, new_bo_token: str, new_wx_code: str):
         """Token刷新后持久化到 config_entry"""
+        if not current():
+            raise RuntimeError("Discarded obsolete refresh")
         _LOGGER.info("独立定时器: 保存新Token到config_entry")
         new_data = {**entry.data}
         new_data[CONF_REFRESH_TOKEN] = new_refresh_token
@@ -56,14 +67,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     api = HuarunGasApi(refresh_token, bo_token, wx_code, on_token_refresh, session=session)
 
     # 存储到 hass.data，供 sensor.py 复用
-    hass.data[DOMAIN][f"{entry.entry_id}_api"] = api
+    hass.data[DOMAIN][api_key] = api
 
     async def _refresh(source):
+        if not current() or api.exhausted:
+            return
+        was_dead = api.session_dead
+        recovered = False
         try:
             await api.async_refresh_token(source)
+            recovered = was_dead and not api.session_dead
         except Exception as exc:
-            # The API emits a throttled diagnostic without server values.
             _LOGGER.debug("续期未完成 %s", type(exc).__name__)
+
+        # Never request a coordinator update inside the credential lock.
+        # Startup has its own initial update. The coordinator owns HA reauth.
+        if source == "startup" or not current():
+            return
+        coordinator = hass.data[DOMAIN].get(f"{entry.entry_id}_coordinator")
+        newly_rejected = api.session_dead and not was_dead
+        if coordinator is not None and (api.exhausted or newly_rejected or recovered):
+            await coordinator.async_request_refresh()
 
     async def _async_refresh_token_hourly(now=None):
         await _refresh("startup" if now is None else "hourly")

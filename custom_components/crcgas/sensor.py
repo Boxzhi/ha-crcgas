@@ -728,7 +728,6 @@ async def async_setup_entry(
     hass.data[DOMAIN][f"{config_entry.entry_id}_payment_cache"] = payment_cache
 
     async def async_update_data():
-        nonlocal reauth_requested
 
         """
 
@@ -817,6 +816,23 @@ async def async_setup_entry(
                 await api.async_refresh_token("business")
             except Exception as exc:
                 _LOGGER.debug("业务前续期未完成 %s", type(exc).__name__)
+
+        if api.exhausted:
+            # Keep history and the last snapshot, never claim a fresh sample.
+            previous = coordinator.data or {}
+            result.update(previous)
+            if not live_store.current_tiers():
+                for key in TIER_KEYS:
+                    result.pop(key, None)
+            result.update(
+                cached_balance=dict(live_store.balance),
+                balance_success_at=live_store.balance_at,
+                tier_success_at=live_store.tier_at,
+                last_success_at=live_store.success_at,
+                interface_results={key: "skipped" for key in
+                                   ("balance", "payments", "bills", "chart", "detail", "binding")},
+            )
+            return result
 
         # 1. Query balance; preserve verified values on a transient failure.
         outcomes["balance"] = "api"
@@ -1045,11 +1061,6 @@ async def async_setup_entry(
         result["integration_status"] = integration_status(outcomes, api.session_dead)
         if result["integration_status"] == "normal":
             live_store.record_success()
-        if result["integration_status"] == "token_expired" and not reauth_requested:
-            reauth_requested = True
-            config_entry.async_start_reauth(hass)
-        elif not api.session_dead:
-            reauth_requested = False
         result["interface_results"] = dict(outcomes)
         result["balance_data_status"] = ("fresh" if outcomes.get("balance") == "ok" else
                                          "stale" if live_store.balance else "unavailable")
@@ -1113,8 +1124,22 @@ async def async_setup_entry(
     update_lock = asyncio.Lock()
 
     async def async_locked_update():
+        nonlocal reauth_requested
         async with update_lock:
-            return await async_update_data()
+            data = await async_update_data()
+            if api.exhausted:
+                data["integration_status"] = "token_expired"
+                payment_cache.mark_stale()
+                data.update(payment_cache.sensor_data())
+                data["balance_data_status"] = "stale" if live_store.balance else "unavailable"
+                data["tier_data_status"] = "stale" if live_store.current_tiers() else "unavailable"
+            if data["integration_status"] == "token_expired" and not reauth_requested:
+                if hass.data[DOMAIN].get(f"{config_entry.entry_id}_api") is api:
+                    config_entry.async_start_reauth(hass)
+                    reauth_requested = True
+            elif not api.session_dead:
+                reauth_requested = False
+            return data
 
     coordinator = DataUpdateCoordinator(
 
@@ -1266,6 +1291,9 @@ async def async_setup_entry(
         finally:
             if not asyncio.current_task().cancelling():
                 timer.start()
+
+        if api.exhausted:
+            return
 
         # 修正短期统计 sum 冷启动问题（立即执行，可能无记录）
         try:

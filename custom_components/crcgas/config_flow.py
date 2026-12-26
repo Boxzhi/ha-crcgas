@@ -9,6 +9,7 @@ from homeassistant.helpers.selector import (
     NumberSelector, NumberSelectorConfig, NumberSelectorMode,
     TimeSelector, TextSelector, TextSelectorConfig, TextSelectorType,
 )
+from . import auth_diag
 from .const import (
     API_GET_BINDING_CONS, BASE_URL, CONF_AREA, CONF_BO_TOKEN,
     CONF_CONS_ADDR, CONF_CONS_NAME, CONF_CONS_NO, CONF_MOBILE,
@@ -200,11 +201,11 @@ class ConfigFlow(ScheduleSteps, config_entries.ConfigFlow, domain=DOMAIN):
 
                 data = await response.json()
 
-                msg = data.get("msg", "")
+                msg = str(data.get("msg") or "")
                 status_code = data.get("statusCode", "")
 
-                if "会话超时" in msg or "SESSION_TIMEOUT" in str(status_code).upper():
-                    _LOGGER.warning(f"Token验证返回会话超时: {msg}")
+                if "会话超时" in msg or str(status_code).strip().upper() == "SESSION_TIMEOUT":
+                    _LOGGER.warning("Token验证返回会话超时")
                     return {"success": False, "error": "session_timeout"}
 
                 if data.get("success") and data.get("statusCode") == "200":
@@ -215,14 +216,15 @@ class ConfigFlow(ScheduleSteps, config_entries.ConfigFlow, domain=DOMAIN):
                         _LOGGER.info("无绑定户号")
                         return {"success": False, "error": "no_binding"}
                 else:
-                    _LOGGER.warning(f"Token验证失败: success={data.get('success')}, msg={msg}, statusCode={status_code}")
+                    _LOGGER.warning("Token验证失败: statusCode=%s msg_class=%s",
+                                    auth_diag.safe_status(status_code), auth_diag.message_class(msg))
                     return {"success": False, "error": "auth_failed"}
 
         except TimeoutError:
             _LOGGER.error("连接华润燃气服务器超时")
             return {"success": False, "error": "network_error"}
         except Exception as e:
-            _LOGGER.exception(f"验证请求异常: {type(e).__name__}: {e}")
+            _LOGGER.error("验证请求异常: %s", type(e).__name__)
             return {"success": False, "error": "network_error"}
 
 

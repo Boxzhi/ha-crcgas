@@ -71,6 +71,11 @@ class PaymentHistory:
         return [row for row in self._snapshot["records"]
                 if year - 2 <= int(row["payTime"][:4]) <= year]
 
+    def mark_stale(self):
+        """Keep WebSocket and sensor freshness in sync during reauthentication."""
+        if self._snapshot is not None:
+            self._status = "stale"
+
     def sensor_data(self):
         data = dict.fromkeys(PAYMENT_KEYS)
         data["payment_history_status"] = self._status

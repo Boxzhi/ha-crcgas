@@ -70,6 +70,8 @@ class HuarunGasApi:
         self._rejections = 0
         self._last_warning = float("-inf")
         self._diag = {}
+        self._last_signature = None
+        self._exhausted = False
 
     def _mark_session_alive(self):
         # A working business call disproves expiry, but not a refresh failure.
@@ -83,7 +85,14 @@ class HuarunGasApi:
                    for left in (self.get_token_remaining_seconds(),
                                 self.get_token_remaining_seconds(self.refresh_token)))
 
+    @property
+    def exhausted(self):
+        """Only a new config entry instance can resume a rejected, expired pair."""
+        return self._exhausted
+
     def refresh_due(self, threshold_seconds):
+        if self.exhausted:
+            return False
         if self._failures:
             return time.monotonic() >= self._retry_at
         return self.is_token_expiring_soon(threshold_seconds)
@@ -101,7 +110,7 @@ class HuarunGasApi:
         """
         msg = str(data.get("msg") or "")
         status_code = data.get("statusCode", "")
-        return "会话超时" in msg or "SESSION_TIMEOUT" in str(status_code).upper()
+        return "会话超时" in msg or str(status_code).strip().upper() == "SESSION_TIMEOUT"
 
     def _get_headers(self) -> dict:
         """获取请求头（动态更新token）"""
@@ -126,11 +135,13 @@ class HuarunGasApi:
 
     @property
     def session_dead(self):
-        """Two separate server rejections; business outcomes also gate HA reauth."""
-        return self._rejections >= 2
+        """Use the normal two-rejection rule unless both expiries are confirmed."""
+        return self.exhausted or self._rejections >= 2
 
     async def _exchange(self, method, endpoint, **kwargs):
         """Single HTTP exchange. Caller owns the credential lock."""
+        if self.exhausted:
+            raise ApiResponseError("Waiting for reauthentication")
         url = f"{BASE_URL}{endpoint}"
         try:
             async with self._session.request(
@@ -200,6 +211,8 @@ class HuarunGasApi:
             return await self._refresh_locked(source)
 
     async def _refresh_locked(self, source):
+        if self.exhausted:
+            raise ApiResponseError("Waiting for reauthentication")
         if time.monotonic() < self._retry_at:
             raise ApiResponseError("Local refresh backoff")
         self._refresh_error = None
@@ -216,11 +229,18 @@ class HuarunGasApi:
                 raise ApiResponseError("Token refresh unsuccessful")
             result = data.get("dataResult")
             if not isinstance(result, dict):
+                if "dataResult" not in data:
+                    diag["outcome"] = "missing_result"
+                elif result is None:
+                    diag["outcome"] = "null_result"
+                else:
+                    diag["outcome"] = "unexpected_result"
                 raise ApiResponseError("Invalid token refresh response")
             new_rt = result.get("refresh-token") or result.get("refreshToken")
             new_bt = result.get("bo-token") or result.get("boToken")
             new_wx = result.get("wxCode") or result.get("wxcode") or self.wx_code
             if not all(isinstance(value, str) and value for value in (new_rt, new_bt, new_wx)):
+                diag["outcome"] = "incomplete_pair" if result else "empty_object"
                 raise ApiResponseError("Token refresh response missing credentials")
             changed = (new_rt != self.refresh_token, new_bt != self.bo_token, new_wx != self.wx_code)
             bo_extended = auth_diag.extended(self.bo_token, new_bt)
@@ -250,9 +270,10 @@ class HuarunGasApi:
             self._refresh_error = type(exc)
             if isinstance(exc, SessionTimeoutError):
                 self._rejections += 1
+                self._exhausted = auth_diag.both_expired(self.bo_token, self.refresh_token)
             else:
                 self._rejections = 0
-            if diag["outcome"] != "unchanged":
+            if diag["outcome"] == "cancelled":
                 diag["outcome"] = type(exc).__name__
             raise
         except Exception as exc:
@@ -261,23 +282,45 @@ class HuarunGasApi:
             raise ApiResponseError("Token refresh or persistence failed") from exc
         finally:
             self._refresh_attempt += 1
-            now = time.monotonic()
-            if self._refresh_error:
-                self._failures += 1
-                delay = (60, 120, 300, 900)[min(self._failures - 1, 3)]
-                # Do not sleep through the last five minutes of either lifetime.
-                if not self.session_dead:
-                    for token in (self.bo_token, self.refresh_token):
-                        left = self.get_token_remaining_seconds(token)
-                        if left:
-                            delay = min(delay, max(60, left - 300))
-                self._retry_at = now + delay
-                diag.update(retry_s=delay, rejected=self._rejections)
-            warn = source == "startup" or (self._refresh_error and now - self._last_warning >= 1800)
-            if warn and self._refresh_error:
-                self._last_warning = now
-            _LOGGER.log(logging.WARNING if warn else logging.INFO,
-                        "CRC GAS 续期诊断 %s", json.dumps(diag, ensure_ascii=False))
+            self._finish_refresh(source, diag)
+
+    def _finish_refresh(self, source, diag):
+        now = time.monotonic()
+        if self.exhausted:
+            self._retry_at = float("inf")
+            diag.update(terminal=True, retry_s=None, rejected=self._rejections)
+        elif self._refresh_error:
+            self._failures += 1
+            delay = (60, 120, 300, 900)[min(self._failures - 1, 3)]
+            if diag["outcome"] == "unchanged" or (
+                diag["outcome"] == "null_result" and diag.get("msg_class") == "not_due"
+            ):
+                delay = 900
+            # Retain the final renewal window. Avoid continuing minute retries
+            # after BO expiry, but still check when the refresh token expires.
+            for token in (self.bo_token, self.refresh_token):
+                left = self.get_token_remaining_seconds(token)
+                if left:
+                    boundary = left if self.session_dead else left - 300
+                    delay = min(delay, max(60, boundary))
+            self._retry_at = now + delay
+            diag.update(retry_s=delay, rejected=self._rejections)
+
+        signature = auth_diag.warning_signature(diag)
+        near_expiry = any(
+            info["left_s"] is not None and 0 < info["left_s"] <= 300
+            for info in (diag["bo"], diag["refresh"])
+        )
+        # Default HA logs filter INFO. Preserve transitions, the last five
+        # minutes, and both independent rejections without repeating stale errors.
+        warn = (source == "startup" or near_expiry or signature != self._last_signature
+                or self._rejections in (1, 2)
+                or (self._refresh_error and now - self._last_warning >= 1800))
+        self._last_signature = signature
+        if warn:
+            self._last_warning = now
+        _LOGGER.log(logging.WARNING if warn else logging.INFO,
+                    "CRC GAS 续期诊断 %s", json.dumps(diag, ensure_ascii=False))
 
     async def async_get_login_info(self) -> Dict[str, Any]:
         """获取登录信息"""

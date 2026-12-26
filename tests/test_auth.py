@@ -203,6 +203,85 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client._generation, 0)
         self.assertEqual(client._diag["outcome"], "internal_or_persistence_error")
 
+    async def test_result_shape_and_code(self):
+        for payload, outcome in [
+            ({"success": True}, "missing_result"),
+            (success(None), "null_result"), (success({}), "empty_object"),
+            (success("text"), "unexpected_result"), (success({"bo-token": "b"}), "incomplete_pair"),
+        ]:
+            payload.update(statusCode="000000", msg="当前无需刷新，用户 private")
+            client, _ = self.make([Response(payload)])
+            with self.assertLogs(api._LOGGER, "WARNING") as logs:
+                with self.assertRaises(api.ApiResponseError):
+                    await client.async_refresh_token()
+            self.assertEqual(client._diag["outcome"], outcome)
+            self.assertEqual(client._diag["statusCode"], "000000")
+            self.assertEqual(client._diag["msg_class"], "not_due")
+            self.assertNotIn("private", str(logs.output))
+            self.assertFalse(client.exhausted)
+            self.assertEqual(client.bo_token, "old-b")
+
+    def test_safe_codes_and_categories(self):
+        for code in ("TOKEN_NOT_EXPIRED", "SESSION_TIMEOUT", "E10023", "0000", 401, -1):
+            self.assertEqual(api.auth_diag.safe_status(code), str(code))
+        for code in ("TOKEN_PRIVATEVALUE", "name@example.com", "a.b.c", "0123456789",
+                     "123\nTOKEN", 1234567890123456, True, {"x":"value"}):
+            self.assertEqual(api.auth_diag.safe_status(code), "other")
+        for msg, expected in [("请求太频繁", "rate_limit"), ("参数错误", "parameter"),
+                              ("请重新登录", "auth"), ("操作成功", "ok"), ("unknown", "other")]:
+            self.assertEqual(api.auth_diag.message_class(msg), expected)
+
+    async def test_double_expiry_terminal_only_after_server_timeout(self):
+        client, session = self.make([Response(success(None)), Response(TIMEOUT)])
+        with patch.object(api.auth_diag, "lifetime", return_value=(10800, 1)):
+            with self.assertRaises(api.ApiResponseError):
+                await client.async_refresh_token("startup")
+            self.assertFalse(client.exhausted)
+            client._retry_at = 0
+            with self.assertRaises(api.SessionTimeoutError):
+                await client.async_refresh_token("urgent")
+        self.assertTrue(client.session_dead)
+        self.assertTrue(client.exhausted)
+        self.assertIsNone(client._diag["retry_s"])
+        self.assertFalse(client.refresh_due(300))
+        for source in ("hourly", "urgent", "business", "manual"):
+            with self.assertRaises(api.ApiResponseError):
+                await client.async_refresh_token(source)
+        with self.assertRaises(api.ApiResponseError):
+            await client.async_get_binding_cons()
+        self.assertEqual(len(session.calls), 2)
+
+    async def test_partial_or_unknown_expiry_not_terminal(self):
+        for exp in (None, 2000, 1000.01):
+            client, _ = self.make([Response(TIMEOUT)])
+            def lifetime(token):
+                return (None, 1 if token == "old-b" else exp)
+            with patch.object(api.auth_diag.time, "time", return_value=1000), \
+                    patch.object(api.auth_diag, "lifetime", lifetime):
+                with self.assertRaises(api.SessionTimeoutError):
+                    await client.async_refresh_token()
+            self.assertFalse(client.exhausted)
+            self.assertFalse(client.session_dead)
+
+    async def test_warning_visibility_across_expiry(self):
+        client, _ = self.make([Response(success(None)) for _ in range(4)]
+                              + [Response(TIMEOUT), Response(TIMEOUT), Response(TOKENS)])
+        with self.assertLogs(api._LOGGER, "WARNING") as logs:
+            for left in (310, 305, 190, 70, 0, 0):
+                client._retry_at = 0
+                with patch.object(client, "get_token_remaining_seconds", return_value=left), \
+                     patch.object(api.auth_diag, "timing", return_value={"left_s": left}):
+                    with self.assertRaises((api.ApiResponseError, api.SessionTimeoutError)):
+                        await client.async_refresh_token("urgent")
+            client._retry_at = 0
+            await client.async_refresh_token("urgent")
+        # Only the duplicate outside the 5-minute window is throttled.
+        self.assertEqual(len(logs.output), 6)
+        self.assertNotIn('"left_s": 305', str(logs.output))
+        for key in ('"left_s": 190', '"left_s": 70', '"rejected": 1',
+                    '"rejected": 2', 'rotated_unverified'):
+            self.assertIn(key, str(logs.output))
+
     async def test_busy_is_not_auth(self):
         client, session = self.make([Response({"success":True,"msg":"系统繁忙","dataResult":"123456789012345"})])
         with self.assertRaises(api.ApiResponseError):
